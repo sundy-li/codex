@@ -1114,6 +1114,29 @@ model_reasoning_effort = "high"
     assert_eq!(contents, expected);
 }
 
+#[tokio::test]
+async fn async_builder_set_model_selection_persists_provider() {
+    let tmp = tempdir().expect("tmpdir");
+    let codex_home = tmp.path().to_path_buf();
+
+    ConfigEditsBuilder::new(&codex_home)
+        .set_model_selection(
+            Some("claude-sonnet-4-6"),
+            Some("anthropic"),
+            Some(ReasoningEffort::High),
+        )
+        .apply()
+        .await
+        .expect("persist");
+
+    let contents = std::fs::read_to_string(codex_home.join(CONFIG_TOML_FILE)).expect("read config");
+    let expected = r#"model = "claude-sonnet-4-6"
+model_reasoning_effort = "high"
+model_provider = "anthropic"
+"#;
+    assert_eq!(contents, expected);
+}
+
 #[test]
 fn blocking_builder_set_model_round_trips_back_and_forth() {
     let tmp = tempdir().expect("tmpdir");

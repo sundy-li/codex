@@ -42,6 +42,7 @@ codex-feedback = { workspace = true }
 codex-login = { workspace = true }
 codex-mcp = { workspace = true }
 codex-model-provider-info = { workspace = true }
+codex-model-runtime = { workspace = true }
 codex-models-manager = { workspace = true }
 ed25519-dalek = { workspace = true }
 codex-shell-command = { workspace = true }

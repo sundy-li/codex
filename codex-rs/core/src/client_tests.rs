@@ -9,11 +9,17 @@ use super::X_CODEX_WINDOW_ID_HEADER;
 use super::X_OPENAI_SUBAGENT_HEADER;
 use codex_app_server_protocol::AuthMode;
 use codex_model_provider::BearerAuthProvider;
+use codex_model_provider_info::ModelProviderInfo;
 use codex_model_provider_info::WireApi;
 use codex_model_provider_info::create_oss_provider_with_base_url;
 use codex_otel::SessionTelemetry;
 use codex_protocol::ThreadId;
+use codex_protocol::models::BaseInstructions;
+use codex_protocol::models::ContentItem;
+use codex_protocol::models::ResponseItem;
 use codex_protocol::openai_models::ModelInfo;
+use codex_protocol::protocol::RealtimeOutputModality;
+use codex_protocol::protocol::RealtimeVoice;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
 use pretty_assertions::assert_eq;
@@ -21,6 +27,38 @@ use serde_json::json;
 
 fn test_model_client(session_source: SessionSource) -> ModelClient {
     let provider = create_oss_provider_with_base_url("https://example.com/v1", WireApi::Responses);
+    test_model_client_with_provider(provider, session_source)
+}
+
+fn test_anthropic_model_client(session_source: SessionSource) -> ModelClient {
+    test_model_client_with_provider(
+        ModelProviderInfo {
+            name: "Claude".to_string(),
+            base_url: Some("https://example.com".to_string()),
+            env_key: None,
+            env_key_instructions: None,
+            experimental_bearer_token: Some("anthropic-token".to_string()),
+            auth: None,
+            wire_api: WireApi::Anthropic,
+            models: None,
+            query_params: None,
+            http_headers: None,
+            env_http_headers: None,
+            request_max_retries: Some(0),
+            stream_max_retries: Some(0),
+            stream_idle_timeout_ms: Some(5_000),
+            websocket_connect_timeout_ms: None,
+            requires_openai_auth: false,
+            supports_websockets: false,
+        },
+        session_source,
+    )
+}
+
+fn test_model_client_with_provider(
+    provider: ModelProviderInfo,
+    session_source: SessionSource,
+) -> ModelClient {
     ModelClient::new(
         /*auth_manager*/ None,
         ThreadId::new(),
@@ -32,6 +70,24 @@ fn test_model_client(session_source: SessionSource) -> ModelClient {
         /*include_timing_metrics*/ false,
         /*beta_features_header*/ None,
     )
+}
+
+fn prompt_with_user_message(text: &str) -> super::Prompt {
+    super::Prompt {
+        input: vec![ResponseItem::Message {
+            id: None,
+            role: "user".to_string(),
+            content: vec![ContentItem::InputText {
+                text: text.to_string(),
+            }],
+            end_turn: None,
+            phase: None,
+        }],
+        base_instructions: BaseInstructions {
+            text: "You are concise.".to_string(),
+        },
+        ..Default::default()
+    }
 }
 
 fn test_model_info() -> ModelInfo {
@@ -168,4 +224,78 @@ fn auth_request_telemetry_context_tracks_attached_auth_and_retry_phase() {
     assert!(auth_context.retry_after_unauthorized);
     assert_eq!(auth_context.recovery_mode, Some("managed"));
     assert_eq!(auth_context.recovery_phase, Some("refresh_token"));
+}
+
+#[tokio::test]
+async fn compact_conversation_history_errors_for_anthropic_provider() {
+    let client = test_anthropic_model_client(SessionSource::Cli);
+    let err = client
+        .compact_conversation_history(
+            &prompt_with_user_message("hello"),
+            &test_model_info(),
+            /*effort*/ None,
+            codex_protocol::config_types::ReasoningSummary::None,
+            &test_session_telemetry(),
+        )
+        .await
+        .expect_err("anthropic compaction should be rejected");
+
+    assert_eq!(
+        err.to_string(),
+        "configured model provider `Claude` does not support conversation compaction"
+    );
+}
+
+#[tokio::test]
+async fn summarize_memories_errors_for_anthropic_provider() {
+    let client = test_anthropic_model_client(SessionSource::Cli);
+    let err = client
+        .summarize_memories(
+            vec![codex_api::RawMemory {
+                id: "mem-1".to_string(),
+                metadata: codex_api::RawMemoryMetadata {
+                    source_path: "/tmp/test".to_string(),
+                },
+                items: Vec::new(),
+            }],
+            &test_model_info(),
+            /*effort*/ None,
+            &test_session_telemetry(),
+        )
+        .await
+        .expect_err("anthropic memories should be rejected");
+
+    assert_eq!(
+        err.to_string(),
+        "configured model provider `Claude` does not support memory summarization"
+    );
+}
+
+#[tokio::test]
+async fn realtime_call_errors_for_anthropic_provider() {
+    let client = test_anthropic_model_client(SessionSource::Cli);
+    let result = client
+        .create_realtime_call_with_headers(
+            "offer".to_string(),
+            codex_api::RealtimeSessionConfig {
+                instructions: "test".to_string(),
+                model: Some("gpt-realtime".to_string()),
+                session_id: Some("session-1".to_string()),
+                event_parser: codex_api::RealtimeEventParser::RealtimeV2,
+                session_mode: codex_api::RealtimeSessionMode::Conversational,
+                output_modality: RealtimeOutputModality::Text,
+                voice: RealtimeVoice::Alloy,
+            },
+            http::HeaderMap::new(),
+        )
+        .await;
+    let err = match result {
+        Ok(_) => panic!("anthropic realtime should be rejected"),
+        Err(err) => err,
+    };
+
+    assert_eq!(
+        err.to_string(),
+        "configured model provider `Claude` does not support realtime conversations"
+    );
 }

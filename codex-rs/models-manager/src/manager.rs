@@ -26,6 +26,7 @@ use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CoreResult;
 use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::openai_models::ModelPreset;
+use codex_protocol::openai_models::ModelVisibility;
 use codex_protocol::openai_models::ModelsResponse;
 use codex_response_debug_context::extract_response_debug_context;
 use codex_response_debug_context::telemetry_transport_error_message;
@@ -181,6 +182,8 @@ pub struct ModelsManager {
     collaboration_modes_config: CollaborationModesConfig,
     etag: RwLock<Option<String>>,
     cache_manager: ModelsCacheManager,
+    selected_model: Option<String>,
+    provider_models: Vec<String>,
     provider: SharedModelProvider,
 }
 
@@ -195,6 +198,7 @@ impl ModelsManager {
         auth_manager: Arc<AuthManager>,
         model_catalog: Option<ModelsResponse>,
         collaboration_modes_config: CollaborationModesConfig,
+        manager_config: ModelsManagerConfig,
     ) -> Self {
         Self::new_with_provider(
             codex_home,
@@ -202,6 +206,7 @@ impl ModelsManager {
             model_catalog,
             collaboration_modes_config,
             ModelProviderInfo::create_openai_provider(/*base_url*/ None),
+            manager_config,
         )
     }
 
@@ -215,7 +220,13 @@ impl ModelsManager {
         model_catalog: Option<ModelsResponse>,
         collaboration_modes_config: CollaborationModesConfig,
         provider_info: ModelProviderInfo,
+        manager_config: ModelsManagerConfig,
     ) -> Self {
+        let provider_models = if manager_config.provider_models.is_empty() {
+            provider_info.resolved_model_slugs().unwrap_or_default()
+        } else {
+            manager_config.provider_models.clone()
+        };
         let model_provider = create_model_provider(provider_info, Some(auth_manager));
         let cache_path = codex_home.join(MODEL_CACHE_FILE);
         let cache_manager = ModelsCacheManager::new(cache_path, DEFAULT_MODEL_CACHE_TTL);
@@ -233,6 +244,8 @@ impl ModelsManager {
             collaboration_modes_config,
             etag: RwLock::new(None),
             cache_manager,
+            selected_model: manager_config.selected_model,
+            provider_models,
             provider: model_provider,
         }
     }
@@ -314,7 +327,18 @@ impl ModelsManager {
     #[instrument(level = "info", skip(self, config), fields(model = model))]
     pub async fn get_model_info(&self, model: &str, config: &ModelsManagerConfig) -> ModelInfo {
         let remote_models = self.get_remote_models().await;
-        Self::construct_model_info_from_candidates(model, &remote_models, config)
+        let provider_models = Self::configured_provider_models(
+            self.provider.info(),
+            config.selected_model.as_ref(),
+            if config.provider_models.is_empty() {
+                &self.provider_models
+            } else {
+                &config.provider_models
+            },
+            config.provider_is_openai,
+            &remote_models,
+        );
+        Self::construct_model_info_from_candidates(model, &provider_models, &remote_models, config)
     }
 
     fn find_model_by_longest_prefix(model: &str, candidates: &[ModelInfo]) -> Option<ModelInfo> {
@@ -355,12 +379,15 @@ impl ModelsManager {
 
     fn construct_model_info_from_candidates(
         model: &str,
+        provider_candidates: &[ModelInfo],
         candidates: &[ModelInfo],
         config: &ModelsManagerConfig,
     ) -> ModelInfo {
         // First use the normal longest-prefix match. If that misses, allow a narrowly scoped
         // retry for namespaced slugs like `custom/gpt-5.3-codex`.
-        let remote = Self::find_model_by_longest_prefix(model, candidates)
+        let remote = Self::find_model_by_longest_prefix(model, provider_candidates)
+            .or_else(|| Self::find_model_by_namespaced_suffix(model, provider_candidates))
+            .or_else(|| Self::find_model_by_longest_prefix(model, candidates))
             .or_else(|| Self::find_model_by_namespaced_suffix(model, candidates));
         let model_info = if let Some(remote) = remote {
             ModelInfo {
@@ -523,9 +550,19 @@ impl ModelsManager {
 
     /// Build picker-ready presets from the active catalog snapshot.
     fn build_available_models(&self, mut remote_models: Vec<ModelInfo>) -> Vec<ModelPreset> {
-        remote_models.sort_by(|a, b| a.priority.cmp(&b.priority));
+        let mut models = Self::configured_provider_models(
+            self.provider.info(),
+            self.selected_model.as_ref(),
+            &self.provider_models,
+            self.provider.info().is_openai(),
+            &remote_models,
+        );
+        if models.is_empty() {
+            remote_models.sort_by(|a, b| a.priority.cmp(&b.priority));
+            models = remote_models;
+        }
 
-        let mut presets: Vec<ModelPreset> = remote_models.into_iter().map(Into::into).collect();
+        let mut presets: Vec<ModelPreset> = models.into_iter().map(Into::into).collect();
         let auth_mode = self
             .provider
             .auth_manager()
@@ -536,6 +573,51 @@ impl ModelsManager {
         ModelPreset::mark_default_by_picker_visibility(&mut presets);
 
         presets
+    }
+
+    fn configured_provider_models(
+        provider_info: &ModelProviderInfo,
+        selected_model: Option<&String>,
+        provider_models: &[String],
+        provider_is_openai: bool,
+        candidates: &[ModelInfo],
+    ) -> Vec<ModelInfo> {
+        let mut configured_models = provider_models.to_vec();
+        if !provider_is_openai
+            && let Some(selected_model) = selected_model
+            && !configured_models.contains(selected_model)
+        {
+            configured_models.push(selected_model.clone());
+        }
+        if configured_models.is_empty()
+            && provider_info.resolved_model_slugs().is_none()
+            && provider_info.is_openai()
+        {
+            return Vec::new();
+        }
+        configured_models
+            .into_iter()
+            .map(|slug| Self::configured_model_info(slug.as_str(), candidates))
+            .collect()
+    }
+
+    fn configured_model_info(model: &str, candidates: &[ModelInfo]) -> ModelInfo {
+        if let Some(remote) = Self::find_model_by_longest_prefix(model, candidates)
+            .or_else(|| Self::find_model_by_namespaced_suffix(model, candidates))
+        {
+            ModelInfo {
+                slug: model.to_string(),
+                visibility: ModelVisibility::List,
+                used_fallback_model_metadata: false,
+                ..remote
+            }
+        } else {
+            ModelInfo {
+                visibility: ModelVisibility::List,
+                used_fallback_model_metadata: false,
+                ..model_info::configured_model_info_from_slug(model)
+            }
+        }
     }
 
     async fn get_remote_models(&self) -> Vec<ModelInfo> {
@@ -558,6 +640,7 @@ impl ModelsManager {
             /*model_catalog*/ None,
             CollaborationModesConfig::default(),
             provider,
+            ModelsManagerConfig::default(),
         )
     }
 
@@ -582,12 +665,48 @@ impl ModelsManager {
         model: &str,
         config: &ModelsManagerConfig,
     ) -> ModelInfo {
-        let candidates: &[ModelInfo] = if let Some(model_catalog) = config.model_catalog.as_ref() {
-            &model_catalog.models
+        let remote_candidates: &[ModelInfo] =
+            if let Some(model_catalog) = config.model_catalog.as_ref() {
+                &model_catalog.models
+            } else {
+                &[]
+            };
+        let provider_info = if config.provider_is_openai {
+            ModelProviderInfo::create_openai_provider(/*base_url*/ None)
         } else {
-            &[]
+            ModelProviderInfo {
+                name: "Configured provider".to_string(),
+                base_url: None,
+                env_key: None,
+                env_key_instructions: None,
+                experimental_bearer_token: None,
+                auth: None,
+                wire_api: codex_model_provider_info::WireApi::Responses,
+                models: None,
+                query_params: None,
+                http_headers: None,
+                env_http_headers: None,
+                request_max_retries: None,
+                stream_max_retries: None,
+                stream_idle_timeout_ms: None,
+                websocket_connect_timeout_ms: None,
+                requires_openai_auth: false,
+                supports_websockets: false,
+            }
         };
-        Self::construct_model_info_from_candidates(model, candidates, config)
+        let provider_candidates = Self::configured_provider_models(
+            &provider_info,
+            config.selected_model.as_ref(),
+            &config.provider_models,
+            config.provider_is_openai,
+            remote_candidates,
+        );
+        Self::construct_model_info_from_candidates(
+            model,
+            &provider_candidates,
+            remote_candidates,
+            config,
+        )
     }
 }
 

@@ -67,6 +67,7 @@ use crate::legacy_core::windows_sandbox::WindowsSandboxLevelExt;
 use crate::mention_codec::LinkedMention;
 use crate::mention_codec::encode_history_mentions;
 use crate::model_catalog::ModelCatalog;
+use crate::model_catalog::ModelPickerEntry;
 use crate::multi_agents;
 use crate::status::RateLimitWindowDisplay;
 use crate::status::StatusAccountDisplay;
@@ -116,6 +117,7 @@ use codex_git_utils::current_branch_name;
 use codex_git_utils::get_git_repo_root;
 use codex_git_utils::local_git_branches;
 use codex_git_utils::recent_commits;
+use codex_model_provider_info::ModelProviderInfo;
 use codex_otel::RuntimeMetricsSummary;
 use codex_otel::SessionTelemetry;
 use codex_protocol::ThreadId;
@@ -7540,6 +7542,24 @@ impl ChatWidget {
             return;
         }
 
+        let picker_models = match self.model_catalog.try_list_picker_models() {
+            Ok(models) => models,
+            Err(_) => {
+                self.add_info_message(
+                    "Models are being updated; please try /model again in a moment.".to_string(),
+                    /*hint*/ None,
+                );
+                return;
+            }
+        };
+        if picker_models
+            .iter()
+            .any(|entry| entry.provider_id != self.config.model_provider_id)
+        {
+            self.open_provider_model_popup(picker_models);
+            return;
+        }
+
         let presets: Vec<ModelPreset> = match self.model_catalog.try_list_models() {
             Ok(models) => models,
             Err(_) => {
@@ -7850,10 +7870,12 @@ impl ChatWidget {
                 let model = preset.model.clone();
                 let should_prompt_plan_mode_scope = self.should_prompt_plan_mode_reasoning_scope(
                     model.as_str(),
+                    self.config.model_provider_id.as_str(),
                     Some(preset.default_reasoning_effort),
                 );
                 let actions = Self::model_selection_actions(
                     model.clone(),
+                    self.config.model_provider_id.clone(),
                     Some(preset.default_reasoning_effort),
                     should_prompt_plan_mode_scope,
                 );
@@ -7917,6 +7939,60 @@ impl ChatWidget {
         }
     }
 
+    fn open_provider_model_popup(&mut self, selections: Vec<ModelPickerEntry>) {
+        if selections.is_empty() {
+            self.add_info_message(
+                "No models are available right now.".to_string(),
+                /*hint*/ None,
+            );
+            return;
+        }
+
+        let current_provider_id = self.config.model_provider_id.clone();
+        let current_model = self.current_model().to_string();
+        let mut items: Vec<SelectionItem> = Vec::new();
+        for selection in selections {
+            let name = selection.label.clone();
+            let description = if selection.preset.description.is_empty() {
+                Some(format!("Provider: {}", selection.provider_name))
+            } else {
+                Some(format!(
+                    "{}\nProvider: {}",
+                    selection.preset.description, selection.provider_name
+                ))
+            };
+            let single_supported_effort = selection.preset.supported_reasoning_efforts.len() == 1;
+            let selection_for_action = selection.clone();
+            let actions: Vec<SelectionAction> = vec![Box::new(move |tx| {
+                tx.send(AppEvent::OpenReasoningPopup {
+                    model: selection_for_action.clone(),
+                });
+            })];
+            items.push(SelectionItem {
+                name,
+                description,
+                is_current: selection.provider_id == current_provider_id
+                    && selection.preset.model == current_model,
+                is_default: selection.preset.is_default,
+                actions,
+                dismiss_on_select: single_supported_effort,
+                dismiss_parent_on_child_accept: !single_supported_effort,
+                ..Default::default()
+            });
+        }
+
+        let header = self.model_menu_header(
+            "Select Model and Effort",
+            "Pick a model across all configured providers.",
+        );
+        self.bottom_pane.show_selection_view(SelectionViewParams {
+            footer_hint: Some("Press enter to select reasoning effort, or esc to dismiss.".into()),
+            items,
+            header,
+            ..Default::default()
+        });
+    }
+
     pub(crate) fn open_all_models_popup(&mut self, presets: Vec<ModelPreset>) {
         if presets.is_empty() {
             self.add_info_message(
@@ -7933,10 +8009,17 @@ impl ChatWidget {
             let is_current = preset.model.as_str() == self.current_model();
             let single_supported_effort = preset.supported_reasoning_efforts.len() == 1;
             let preset_for_action = preset.clone();
+            let provider_id = self.config.model_provider_id.clone();
+            let provider_name = self.config.model_provider.name.clone();
             let actions: Vec<SelectionAction> = vec![Box::new(move |tx| {
                 let preset_for_event = preset_for_action.clone();
                 tx.send(AppEvent::OpenReasoningPopup {
-                    model: preset_for_event,
+                    model: ModelPickerEntry {
+                        label: preset_for_event.model.clone(),
+                        provider_id: provider_id.clone(),
+                        provider_name: provider_name.clone(),
+                        preset: preset_for_event,
+                    },
                 });
             })];
             items.push(SelectionItem {
@@ -8010,6 +8093,7 @@ impl ChatWidget {
 
     fn model_selection_actions(
         model_for_action: String,
+        provider_id_for_action: String,
         effort_for_action: Option<ReasoningEffortConfig>,
         should_prompt_plan_mode_scope: bool,
     ) -> Vec<SelectionAction> {
@@ -8026,6 +8110,7 @@ impl ChatWidget {
             tx.send(AppEvent::UpdateReasoningEffort(effort_for_action));
             tx.send(AppEvent::PersistModelSelection {
                 model: model_for_action.clone(),
+                provider_id: provider_id_for_action.clone(),
                 effort: effort_for_action,
             });
         })]
@@ -8034,10 +8119,12 @@ impl ChatWidget {
     fn should_prompt_plan_mode_reasoning_scope(
         &self,
         selected_model: &str,
+        selected_provider_id: &str,
         selected_effort: Option<ReasoningEffortConfig>,
     ) -> bool {
         if !self.collaboration_modes_enabled()
             || self.active_mode_kind() != ModeKind::Plan
+            || selected_provider_id != self.config.model_provider_id
             || selected_model != self.current_model()
         {
             return false;
@@ -8090,6 +8177,7 @@ impl ChatWidget {
             "Set the global default reasoning level and the Plan mode override. This replaces the current {plan_reasoning_source}."
         );
         let subtitle = format!("Choose where to apply {reasoning_phrase}.");
+        let current_provider_id = self.config.model_provider_id.clone();
 
         let plan_only_actions: Vec<SelectionAction> = vec![Box::new({
             let model = model.clone();
@@ -8106,6 +8194,7 @@ impl ChatWidget {
             tx.send(AppEvent::PersistPlanModeReasoningEffort(effort));
             tx.send(AppEvent::PersistModelSelection {
                 model: model.clone(),
+                provider_id: current_provider_id.clone(),
                 effort,
             });
         })];
@@ -8138,9 +8227,19 @@ impl ChatWidget {
     }
 
     /// Open a popup to choose the reasoning effort (stage 2) for the given model.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn open_reasoning_popup(&mut self, preset: ModelPreset) {
-        let default_effort: ReasoningEffortConfig = preset.default_reasoning_effort;
-        let supported = preset.supported_reasoning_efforts;
+        self.open_reasoning_popup_for_selection(ModelPickerEntry {
+            label: preset.model.clone(),
+            provider_id: self.config.model_provider_id.clone(),
+            provider_name: self.config.model_provider.name.clone(),
+            preset,
+        });
+    }
+
+    pub(crate) fn open_reasoning_popup_for_selection(&mut self, selection: ModelPickerEntry) {
+        let default_effort: ReasoningEffortConfig = selection.preset.default_reasoning_effort;
+        let supported = selection.preset.supported_reasoning_efforts.clone();
         let in_plan_mode =
             self.collaboration_modes_enabled() && self.active_mode_kind() == ModeKind::Plan;
 
@@ -8161,9 +8260,9 @@ impl ChatWidget {
             let effort_label = Self::reasoning_effort_label(effort);
             format!("⚠ {effort_label} reasoning effort can quickly consume Plus plan rate limits.")
         });
-        let warn_for_model = preset.model.starts_with("gpt-5.1-codex")
-            || preset.model.starts_with("gpt-5.1-codex-max")
-            || preset.model.starts_with("gpt-5.2");
+        let warn_for_model = selection.preset.model.starts_with("gpt-5.1-codex")
+            || selection.preset.model.starts_with("gpt-5.1-codex-max")
+            || selection.preset.model.starts_with("gpt-5.2");
 
         struct EffortChoice {
             stored: Option<ReasoningEffortConfig>,
@@ -8187,15 +8286,19 @@ impl ChatWidget {
 
         if choices.len() == 1 {
             let selected_effort = choices.first().and_then(|c| c.stored);
-            let selected_model = preset.model;
-            if self.should_prompt_plan_mode_reasoning_scope(&selected_model, selected_effort) {
+            let selected_model = selection.preset.model.clone();
+            if self.should_prompt_plan_mode_reasoning_scope(
+                &selected_model,
+                &selection.provider_id,
+                selected_effort,
+            ) {
                 self.app_event_tx
                     .send(AppEvent::OpenPlanReasoningScopePrompt {
                         model: selected_model,
                         effort: selected_effort,
                     });
             } else {
-                self.apply_model_and_effort(selected_model, selected_effort);
+                self.apply_model_and_effort(selected_model, selection.provider_id, selected_effort);
             }
             return;
         }
@@ -8208,8 +8311,9 @@ impl ChatWidget {
             .or_else(|| choices.iter().find_map(|choice| choice.stored))
             .or(Some(default_effort));
 
-        let model_slug = preset.model.to_string();
-        let is_current_model = self.current_model() == preset.model.as_str();
+        let model_slug = selection.preset.model.to_string();
+        let is_current_model = self.current_model() == selection.preset.model.as_str()
+            && self.config.model_provider_id == selection.provider_id;
         let highlight_choice = if is_current_model {
             if in_plan_mode {
                 self.config
@@ -8260,9 +8364,13 @@ impl ChatWidget {
             };
 
             let model_for_action = model_slug.clone();
+            let provider_id_for_action = selection.provider_id.clone();
             let choice_effort = choice.stored;
-            let should_prompt_plan_mode_scope =
-                self.should_prompt_plan_mode_reasoning_scope(model_slug.as_str(), choice_effort);
+            let should_prompt_plan_mode_scope = self.should_prompt_plan_mode_reasoning_scope(
+                model_slug.as_str(),
+                selection.provider_id.as_str(),
+                choice_effort,
+            );
             let actions: Vec<SelectionAction> = vec![Box::new(move |tx| {
                 if should_prompt_plan_mode_scope {
                     tx.send(AppEvent::OpenPlanReasoningScopePrompt {
@@ -8274,6 +8382,7 @@ impl ChatWidget {
                     tx.send(AppEvent::UpdateReasoningEffort(choice_effort));
                     tx.send(AppEvent::PersistModelSelection {
                         model: model_for_action.clone(),
+                        provider_id: provider_id_for_action.clone(),
                         effort: choice_effort,
                     });
                 }
@@ -8292,7 +8401,7 @@ impl ChatWidget {
 
         let mut header = ColumnRenderable::new();
         header.push(Line::from(
-            format!("Select Reasoning Level for {model_slug}").bold(),
+            format!("Select Reasoning Level for {}", selection.label).bold(),
         ));
 
         self.bottom_pane.show_selection_view(SelectionViewParams {
@@ -8325,10 +8434,18 @@ impl ChatWidget {
             .send(AppEvent::UpdateReasoningEffort(effort));
     }
 
-    fn apply_model_and_effort(&self, model: String, effort: Option<ReasoningEffortConfig>) {
+    fn apply_model_and_effort(
+        &self,
+        model: String,
+        provider_id: String,
+        effort: Option<ReasoningEffortConfig>,
+    ) {
         self.apply_model_and_effort_without_persist(model.clone(), effort);
-        self.app_event_tx
-            .send(AppEvent::PersistModelSelection { model, effort });
+        self.app_event_tx.send(AppEvent::PersistModelSelection {
+            model,
+            provider_id,
+            effort,
+        });
     }
 
     /// Open the permissions popup (alias for /permissions).
@@ -9363,6 +9480,7 @@ impl ChatWidget {
 
     /// Set the model in the widget's config copy and stored collaboration mode.
     pub(crate) fn set_model(&mut self, model: &str) {
+        self.config.model = Some(model.to_string());
         self.current_collaboration_mode = self.current_collaboration_mode.with_updates(
             Some(model.to_string()),
             /*effort*/ None,
@@ -9374,6 +9492,11 @@ impl ChatWidget {
             mask.model = Some(model.to_string());
         }
         self.refresh_model_dependent_surfaces();
+    }
+
+    pub(crate) fn set_model_provider(&mut self, provider_id: String, provider: ModelProviderInfo) {
+        self.config.model_provider_id = provider_id;
+        self.config.model_provider = provider;
     }
 
     fn set_service_tier_selection(&mut self, service_tier: Option<ServiceTier>) {

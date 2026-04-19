@@ -740,6 +740,12 @@ impl ConfigBuilder {
 impl Config {
     pub fn to_models_manager_config(&self) -> ModelsManagerConfig {
         ModelsManagerConfig {
+            selected_model: self.model.clone(),
+            provider_models: self
+                .model_provider
+                .resolved_model_slugs()
+                .unwrap_or_default(),
+            provider_is_openai: self.model_provider.is_openai(),
             model_context_window: self.model_context_window,
             model_auto_compact_token_limit: self.model_auto_compact_token_limit,
             tool_output_token_limit: self.tool_output_token_limit,

@@ -1910,6 +1910,92 @@ async fn model_selection_popup_snapshot() {
 }
 
 #[tokio::test]
+async fn model_selection_popup_includes_other_provider_models_and_labels_duplicates() {
+    let (mut chat, _rx, _op_rx) = make_chatwidget_manual(Some("gpt-5.4")).await;
+    chat.thread_id = Some(ThreadId::new());
+    chat.config.model = Some("gpt-5.4".to_string());
+    chat.config.model_provider_id = "openai".to_string();
+    chat.config.model_providers.insert(
+        "anthropic".to_string(),
+        codex_model_provider_info::ModelProviderInfo {
+            name: "Claude".to_string(),
+            base_url: Some("https://api.anthropic.com".to_string()),
+            env_key: Some("ANTHROPIC_API_KEY".to_string()),
+            env_key_instructions: None,
+            experimental_bearer_token: None,
+            auth: None,
+            wire_api: codex_model_provider_info::WireApi::Anthropic,
+            models: Some(Vec::new()),
+            query_params: None,
+            http_headers: None,
+            env_http_headers: None,
+            request_max_retries: None,
+            stream_max_retries: None,
+            stream_idle_timeout_ms: None,
+            websocket_connect_timeout_ms: None,
+            requires_openai_auth: false,
+            supports_websockets: false,
+        },
+    );
+    chat.config.model_providers.insert(
+        "proxy".to_string(),
+        codex_model_provider_info::ModelProviderInfo {
+            name: "Proxy".to_string(),
+            base_url: Some("https://proxy.example.com/v1".to_string()),
+            env_key: Some("PROXY_API_KEY".to_string()),
+            env_key_instructions: None,
+            experimental_bearer_token: None,
+            auth: None,
+            wire_api: codex_model_provider_info::WireApi::Responses,
+            models: Some(vec!["gpt-5.4".to_string()]),
+            query_params: None,
+            http_headers: None,
+            env_http_headers: None,
+            request_max_retries: None,
+            stream_max_retries: None,
+            stream_idle_timeout_ms: None,
+            websocket_connect_timeout_ms: None,
+            requires_openai_auth: false,
+            supports_websockets: false,
+        },
+    );
+    chat.model_catalog = test_model_catalog(&chat.config);
+
+    let picker_models = chat
+        .model_catalog()
+        .try_list_picker_models()
+        .expect("picker models");
+    let picker_labels = picker_models
+        .iter()
+        .map(|entry| entry.label.as_str())
+        .collect::<Vec<_>>();
+    assert!(
+        picker_labels.contains(&"gpt-5.4 (OpenAI)"),
+        "expected OpenAI duplicate label: {picker_labels:?}"
+    );
+    assert!(
+        picker_labels.contains(&"gpt-5.4 (Proxy)"),
+        "expected provider duplicate label: {picker_labels:?}"
+    );
+    assert!(
+        picker_labels.contains(&"claude-sonnet-4-6"),
+        "expected anthropic fallback model: {picker_labels:?}"
+    );
+
+    chat.open_model_popup();
+
+    let popup = render_bottom_popup(&chat, /*width*/ 80);
+    assert!(
+        popup.contains("claude-sonnet-4-6"),
+        "expected anthropic fallback model in picker:\n{popup}"
+    );
+    assert!(
+        popup.contains("Pick a model across all configured providers."),
+        "expected unified picker subtitle:\n{popup}"
+    );
+}
+
+#[tokio::test]
 async fn personality_selection_popup_snapshot() {
     let (mut chat, _rx, _op_rx) = make_chatwidget_manual(Some("gpt-5.2-codex")).await;
     chat.thread_id = Some(ThreadId::new());

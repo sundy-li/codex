@@ -144,6 +144,7 @@ use color_eyre::eyre::WrapErr;
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
 use crossterm::event::KeyEventKind;
+use crossterm::event::KeyModifiers;
 use ratatui::style::Stylize;
 use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
@@ -954,6 +955,7 @@ async fn handle_model_migration_prompt_if_needed(
                 app_event_tx.send(AppEvent::UpdateReasoningEffort(mapped_effort));
                 app_event_tx.send(AppEvent::PersistModelSelection {
                     model: target_model.clone(),
+                    provider_id: config.model_provider_id.clone(),
                     effort: mapped_effort,
                 });
             }
@@ -1119,7 +1121,33 @@ fn active_turn_steer_race(error: &TypedRequestError) -> Option<ActiveTurnSteerRa
     Some(ActiveTurnSteerRace::ExpectedTurnMismatch { actual_turn_id })
 }
 
+fn model_picker_shortcut_matches(key_event: KeyEvent) -> bool {
+    if key_event.kind != KeyEventKind::Press || key_event.code != KeyCode::Char('p') {
+        return false;
+    }
+
+    let modifiers = key_event.modifiers;
+    let has_model_picker_modifier = modifiers.contains(KeyModifiers::ALT)
+        || modifiers.contains(KeyModifiers::META)
+        || modifiers.contains(KeyModifiers::SUPER);
+    let has_disallowed_modifier =
+        modifiers.contains(KeyModifiers::CONTROL) || modifiers.contains(KeyModifiers::HYPER);
+
+    has_model_picker_modifier && !has_disallowed_modifier
+}
+
 impl App {
+    fn try_open_model_picker_shortcut(&mut self, key_event: KeyEvent) -> bool {
+        if self.overlay.is_none()
+            && self.chat_widget.no_modal_or_popup_active()
+            && model_picker_shortcut_matches(key_event)
+        {
+            self.chat_widget.open_model_popup();
+            return true;
+        }
+        false
+    }
+
     pub fn chatwidget_init_for_forked_or_resumed_thread(
         &self,
         tui: &mut tui::Tui,
@@ -3939,6 +3967,7 @@ impl App {
         }
         let model_catalog = Arc::new(ModelCatalog::new(
             available_models.clone(),
+            &config,
             CollaborationModesConfig {
                 default_mode_request_user_input: config
                     .features
@@ -4962,6 +4991,7 @@ impl App {
                 self.on_update_reasoning_effort(effort);
             }
             AppEvent::UpdateModel(model) => {
+                self.config.model = Some(model.clone());
                 self.chat_widget.set_model(&model);
             }
             AppEvent::UpdateCollaborationMode(mask) => {
@@ -4983,7 +5013,7 @@ impl App {
                 self.chat_widget.on_realtime_webrtc_local_audio_level(peak);
             }
             AppEvent::OpenReasoningPopup { model } => {
-                self.chat_widget.open_reasoning_popup(model);
+                self.chat_widget.open_reasoning_popup_for_selection(model);
             }
             AppEvent::OpenPlanReasoningScopePrompt { model, effort } => {
                 self.chat_widget
@@ -5364,24 +5394,62 @@ impl App {
                     let _ = (preset, mode);
                 }
             }
-            AppEvent::PersistModelSelection { model, effort } => {
+            AppEvent::PersistModelSelection {
+                model,
+                provider_id,
+                effort,
+            } => {
+                let provider = match self.config.model_providers.get(&provider_id).cloned() {
+                    Some(provider) => provider,
+                    None => {
+                        self.chat_widget.add_error_message(format!(
+                            "Model provider `{provider_id}` is not configured."
+                        ));
+                        return Ok(AppRunControl::Continue);
+                    }
+                };
+                let provider_changed = provider_id != self.config.model_provider_id;
                 let profile = self.active_profile.as_deref();
                 match ConfigEditsBuilder::new(&self.config.codex_home)
                     .with_profile(profile)
-                    .set_model(Some(model.as_str()), effort)
+                    .set_model_selection(Some(model.as_str()), Some(provider_id.as_str()), effort)
                     .apply()
                     .await
                 {
                     Ok(()) => {
+                        self.config.model = Some(model.clone());
+                        self.config.model_reasoning_effort = effort;
+                        self.config.model_provider_id = provider_id.clone();
+                        self.config.model_provider = provider.clone();
+                        self.chat_widget.set_model(&model);
+                        self.chat_widget.set_reasoning_effort(effort);
+                        self.chat_widget
+                            .set_model_provider(provider_id.clone(), provider.clone());
                         let effort_label = effort
                             .map(|selected_effort| selected_effort.to_string())
                             .unwrap_or_else(|| "default".to_string());
-                        tracing::info!("Selected model: {model}, Selected effort: {effort_label}");
+                        tracing::info!(
+                            "Selected model: {model}, provider: {provider_id}, Selected effort: {effort_label}"
+                        );
+                        if provider_changed {
+                            self.start_fresh_session_with_summary_hint(
+                                tui, app_server, /*session_start_source*/ None,
+                                /*initial_user_message*/ None,
+                            )
+                            .await;
+                            self.chat_widget.add_info_message(
+                                format!("Started a new session with {model} on {}.", provider.name),
+                                /*hint*/ None,
+                            );
+                            return Ok(AppRunControl::Continue);
+                        }
                         let mut message = format!("Model changed to {model}");
                         if let Some(label) = Self::reasoning_label_for(&model, effort) {
                             message.push(' ');
                             message.push_str(label);
                         }
+                        message.push_str(" via ");
+                        message.push_str(provider.name.as_str());
                         if let Some(profile) = profile {
                             message.push_str(" for ");
                             message.push_str(profile);
@@ -6386,6 +6454,10 @@ impl App {
         app_server: &mut AppServerSession,
         key_event: KeyEvent,
     ) {
+        if self.try_open_model_picker_shortcut(key_event) {
+            return;
+        }
+
         // Some terminals, especially on macOS, encode Option+Left/Right as Option+b/f unless
         // enhanced keyboard reporting is available. We only treat those word-motion fallbacks as
         // agent-switch shortcuts when the composer is empty so we never steal the expected
@@ -7119,6 +7191,51 @@ mod tests {
             ),
             true
         );
+    }
+
+    #[test]
+    fn model_picker_shortcut_matches_alt_meta_and_super_p_only() {
+        assert!(model_picker_shortcut_matches(KeyEvent::new(
+            KeyCode::Char('p'),
+            KeyModifiers::ALT,
+        )));
+        assert!(model_picker_shortcut_matches(KeyEvent::new(
+            KeyCode::Char('p'),
+            KeyModifiers::META,
+        )));
+        assert!(model_picker_shortcut_matches(KeyEvent::new(
+            KeyCode::Char('p'),
+            KeyModifiers::SUPER,
+        )));
+
+        assert!(!model_picker_shortcut_matches(KeyEvent::new(
+            KeyCode::Char('p'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        )));
+        assert!(!model_picker_shortcut_matches(KeyEvent::new(
+            KeyCode::Char('x'),
+            KeyModifiers::ALT,
+        )));
+        assert!(!model_picker_shortcut_matches(KeyEvent::new(
+            KeyCode::Char('p'),
+            KeyModifiers::NONE,
+        )));
+    }
+
+    #[tokio::test]
+    async fn try_open_model_picker_shortcut_opens_model_popup() {
+        let mut app = make_test_app().await;
+        let thread_id = ThreadId::new();
+        app.chat_widget.handle_thread_session(test_thread_session(
+            thread_id,
+            test_path_buf("/tmp/project"),
+        ));
+
+        let opened = app
+            .try_open_model_picker_shortcut(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::ALT));
+
+        assert!(opened);
+        assert!(!app.chat_widget.no_modal_or_popup_active());
     }
 
     #[tokio::test]

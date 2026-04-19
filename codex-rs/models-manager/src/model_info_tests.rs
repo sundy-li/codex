@@ -43,3 +43,10 @@ fn reasoning_summaries_override_false_is_noop_when_model_is_false() {
 
     assert_eq!(updated, model);
 }
+
+#[test]
+fn configured_model_info_is_not_marked_as_fallback_metadata() {
+    let model = configured_model_info_from_slug("claude-sonnet-4-6");
+
+    assert!(!model.used_fallback_model_metadata);
+}

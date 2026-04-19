@@ -59,6 +59,19 @@ pub fn with_config_overrides(mut model: ModelInfo, config: &ModelsManagerConfig)
 /// Build a minimal fallback model descriptor for missing/unknown slugs.
 pub fn model_info_from_slug(slug: &str) -> ModelInfo {
     warn!("Unknown model {slug} is used. This will use fallback model metadata.");
+    fallback_model_info_from_slug(slug, /*used_fallback_model_metadata*/ true)
+}
+
+/// Build a minimal fallback model descriptor without emitting a warning.
+///
+/// This is used for provider-configured models that are intentionally absent
+/// from the bundled catalog but should still appear in pickers and metadata
+/// lookups without surfacing fallback warnings to the user.
+pub fn configured_model_info_from_slug(slug: &str) -> ModelInfo {
+    fallback_model_info_from_slug(slug, /*used_fallback_model_metadata*/ false)
+}
+
+fn fallback_model_info_from_slug(slug: &str, used_fallback_model_metadata: bool) -> ModelInfo {
     ModelInfo {
         slug: slug.to_string(),
         display_name: slug.to_string(),
@@ -88,7 +101,7 @@ pub fn model_info_from_slug(slug: &str) -> ModelInfo {
         effective_context_window_percent: 95,
         experimental_supported_tools: Vec::new(),
         input_modalities: default_input_modalities(),
-        used_fallback_model_metadata: true, // this is the fallback model metadata
+        used_fallback_model_metadata,
         supports_search_tool: false,
     }
 }

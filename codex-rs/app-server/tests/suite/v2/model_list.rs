@@ -139,6 +139,59 @@ async fn list_models_includes_hidden_models() -> Result<()> {
 }
 
 #[tokio::test]
+async fn list_models_uses_active_provider_model_order() -> Result<()> {
+    let codex_home = TempDir::new()?;
+    std::fs::write(
+        codex_home.path().join("config.toml"),
+        r#"
+model = "claude-sonnet-4-6"
+model_provider = "anthropic"
+approval_policy = "never"
+sandbox_mode = "read-only"
+
+[model_providers.anthropic]
+name = "Claude"
+base_url = "https://api.anthropic.com"
+wire_api = "anthropic"
+models = ["claude-opus-4-6", "claude-sonnet-4-6"]
+"#,
+    )?;
+    let mut mcp = McpProcess::new(codex_home.path()).await?;
+
+    timeout(DEFAULT_TIMEOUT, mcp.initialize()).await??;
+
+    let request_id = mcp
+        .send_list_models_request(ModelListParams {
+            limit: Some(100),
+            cursor: None,
+            include_hidden: None,
+        })
+        .await?;
+
+    let response: JSONRPCResponse = timeout(
+        DEFAULT_TIMEOUT,
+        mcp.read_stream_until_response_message(RequestId::Integer(request_id)),
+    )
+    .await??;
+
+    let ModelListResponse {
+        data: items,
+        next_cursor,
+    } = to_response::<ModelListResponse>(response)?;
+
+    let actual_models = items.into_iter().map(|item| item.model).collect::<Vec<_>>();
+    assert_eq!(
+        actual_models,
+        vec![
+            "claude-opus-4-6".to_string(),
+            "claude-sonnet-4-6".to_string(),
+        ]
+    );
+    assert!(next_cursor.is_none());
+    Ok(())
+}
+
+#[tokio::test]
 async fn list_models_pagination_works() -> Result<()> {
     let codex_home = TempDir::new()?;
     write_models_cache(codex_home.path())?;

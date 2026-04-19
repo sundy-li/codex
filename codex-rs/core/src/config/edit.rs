@@ -29,6 +29,8 @@ pub enum ConfigEdit {
         model: Option<String>,
         effort: Option<ReasoningEffort>,
     },
+    /// Update the active (or default) model provider selection.
+    SetModelProvider { provider: Option<String> },
     /// Update the service tier preference for future turns.
     SetServiceTier { service_tier: Option<ServiceTier> },
     /// Update the active (or default) model personality.
@@ -399,6 +401,12 @@ impl ConfigDocument {
                 );
                 mutated
             }),
+            ConfigEdit::SetModelProvider { provider } => Ok(self.write_profile_value(
+                &["model_provider"],
+                provider
+                    .as_ref()
+                    .map(|provider_value| value(provider_value.clone())),
+            )),
             ConfigEdit::SetServiceTier { service_tier } => Ok(self.write_profile_value(
                 &["service_tier"],
                 service_tier.map(|service_tier| value(service_tier.to_string())),
@@ -932,6 +940,22 @@ impl ConfigEditsBuilder {
         self.edits.push(ConfigEdit::SetModel {
             model: model.map(ToOwned::to_owned),
             effort,
+        });
+        self
+    }
+
+    pub fn set_model_selection(
+        mut self,
+        model: Option<&str>,
+        provider: Option<&str>,
+        effort: Option<ReasoningEffort>,
+    ) -> Self {
+        self.edits.push(ConfigEdit::SetModel {
+            model: model.map(ToOwned::to_owned),
+            effort,
+        });
+        self.edits.push(ConfigEdit::SetModelProvider {
+            provider: provider.map(ToOwned::to_owned),
         });
         self
     }

@@ -1938,6 +1938,7 @@ dependencies = [
  "codex-mcp",
  "codex-model-provider",
  "codex-model-provider-info",
+ "codex-model-runtime",
  "codex-models-manager",
  "codex-network-proxy",
  "codex-otel",
@@ -2497,6 +2498,32 @@ dependencies = [
  "serde",
  "tempfile",
  "toml 0.9.11+spec-1.1.0",
+]
+
+[[package]]
+name = "codex-model-runtime"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "codex-api",
+ "codex-client",
+ "codex-login",
+ "codex-model-provider",
+ "codex-model-provider-info",
+ "codex-otel",
+ "codex-protocol",
+ "codex-response-debug-context",
+ "codex-tools",
+ "eventsource-stream",
+ "futures",
+ "http 1.4.0",
+ "pretty_assertions",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]

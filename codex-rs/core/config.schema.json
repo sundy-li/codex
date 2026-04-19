@@ -1041,6 +1041,14 @@
           "description": "Additional HTTP headers to include in requests to this provider where the (key, value) pairs are the header name and value.",
           "type": "object"
         },
+        "models": {
+          "default": null,
+          "description": "Ordered model slugs exposed for this provider in pickers and metadata lookup.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "name": {
           "description": "Friendly display name.",
           "type": "string"
@@ -2138,6 +2146,13 @@
           "description": "The Responses API exposed by OpenAI at `/v1/responses`.",
           "enum": [
             "responses"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The Anthropic Messages API exposed at `/v1/messages`.",
+          "enum": [
+            "anthropic"
           ],
           "type": "string"
         }

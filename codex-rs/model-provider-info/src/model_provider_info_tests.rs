@@ -19,6 +19,7 @@ base_url = "http://localhost:11434/v1"
         experimental_bearer_token: None,
         auth: None,
         wire_api: WireApi::Responses,
+        models: None,
         query_params: None,
         http_headers: None,
         env_http_headers: None,
@@ -50,6 +51,7 @@ query_params = { api-version = "2025-04-01-preview" }
         experimental_bearer_token: None,
         auth: None,
         wire_api: WireApi::Responses,
+        models: None,
         query_params: Some(maplit::hashmap! {
             "api-version".to_string() => "2025-04-01-preview".to_string(),
         }),
@@ -84,6 +86,7 @@ env_http_headers = { "X-Example-Env-Header" = "EXAMPLE_ENV_VAR" }
         experimental_bearer_token: None,
         auth: None,
         wire_api: WireApi::Responses,
+        models: None,
         query_params: None,
         http_headers: Some(maplit::hashmap! {
             "X-Example-Header".to_string() => "example-value".to_string(),
@@ -104,6 +107,39 @@ env_http_headers = { "X-Example-Env-Header" = "EXAMPLE_ENV_VAR" }
 }
 
 #[test]
+fn test_deserialize_anthropic_model_provider_toml() {
+    let provider_toml = r#"
+name = "Claude"
+base_url = "https://codex.databend.cloud"
+env_key = "ANTHROPIC_API_KEY"
+wire_api = "anthropic"
+models = ["claude-sonnet-4-7", "claude-opus-4-6"]
+        "#;
+    let expected_provider = ModelProviderInfo {
+        name: "Claude".into(),
+        base_url: Some("https://codex.databend.cloud".into()),
+        env_key: Some("ANTHROPIC_API_KEY".into()),
+        env_key_instructions: None,
+        experimental_bearer_token: None,
+        auth: None,
+        wire_api: WireApi::Anthropic,
+        models: Some(vec!["claude-sonnet-4-7".into(), "claude-opus-4-6".into()]),
+        query_params: None,
+        http_headers: None,
+        env_http_headers: None,
+        request_max_retries: None,
+        stream_max_retries: None,
+        stream_idle_timeout_ms: None,
+        websocket_connect_timeout_ms: None,
+        requires_openai_auth: false,
+        supports_websockets: false,
+    };
+
+    let provider: ModelProviderInfo = toml::from_str(provider_toml).unwrap();
+    assert_eq!(expected_provider, provider);
+}
+
+#[test]
 fn test_deserialize_chat_wire_api_shows_helpful_error() {
     let provider_toml = r#"
 name = "OpenAI using Chat Completions"
@@ -114,6 +150,79 @@ wire_api = "chat"
 
     let err = toml::from_str::<ModelProviderInfo>(provider_toml).unwrap_err();
     assert!(err.to_string().contains(CHAT_WIRE_API_REMOVED_ERROR));
+}
+
+#[test]
+fn test_deserialize_unknown_wire_api_lists_anthropic() {
+    let provider_toml = r#"
+name = "Unknown"
+wire_api = "unknown"
+        "#;
+
+    let err = toml::from_str::<ModelProviderInfo>(provider_toml).unwrap_err();
+    let err = err.to_string();
+    assert!(err.contains("responses"));
+    assert!(err.contains("anthropic"));
+}
+
+#[test]
+fn test_anthropic_provider_uses_anthropic_default_base_url() {
+    let provider = ModelProviderInfo {
+        name: "Claude".into(),
+        base_url: None,
+        env_key: Some("ANTHROPIC_API_KEY".into()),
+        env_key_instructions: None,
+        experimental_bearer_token: None,
+        auth: None,
+        wire_api: WireApi::Anthropic,
+        models: None,
+        query_params: None,
+        http_headers: None,
+        env_http_headers: None,
+        request_max_retries: None,
+        stream_max_retries: None,
+        stream_idle_timeout_ms: None,
+        websocket_connect_timeout_ms: None,
+        requires_openai_auth: false,
+        supports_websockets: false,
+    };
+
+    let api_provider = provider
+        .to_api_provider(/*auth_mode*/ None)
+        .expect("anthropic provider should convert");
+
+    assert_eq!(api_provider.base_url, "https://api.anthropic.com");
+}
+
+#[test]
+fn test_anthropic_provider_without_models_uses_builtin_defaults() {
+    let provider = ModelProviderInfo {
+        name: "Claude".into(),
+        base_url: Some("https://api.anthropic.com".into()),
+        env_key: Some("ANTHROPIC_API_KEY".into()),
+        env_key_instructions: None,
+        experimental_bearer_token: None,
+        auth: None,
+        wire_api: WireApi::Anthropic,
+        models: None,
+        query_params: None,
+        http_headers: None,
+        env_http_headers: None,
+        request_max_retries: None,
+        stream_max_retries: None,
+        stream_idle_timeout_ms: None,
+        websocket_connect_timeout_ms: None,
+        requires_openai_auth: false,
+        supports_websockets: false,
+    };
+
+    assert_eq!(
+        provider.resolved_model_slugs(),
+        Some(vec![
+            "claude-sonnet-4-6".to_string(),
+            "claude-opus-4-6".to_string(),
+        ])
+    );
 }
 
 #[test]
@@ -146,6 +255,7 @@ fn test_supports_remote_compaction_for_azure_name() {
         experimental_bearer_token: None,
         auth: None,
         wire_api: WireApi::Responses,
+        models: None,
         query_params: None,
         http_headers: None,
         env_http_headers: None,
@@ -170,6 +280,7 @@ fn test_supports_remote_compaction_for_non_openai_non_azure_provider() {
         experimental_bearer_token: None,
         auth: None,
         wire_api: WireApi::Responses,
+        models: None,
         query_params: None,
         http_headers: None,
         env_http_headers: None,

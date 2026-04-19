@@ -26,6 +26,7 @@ use std::time::Duration;
 const DEFAULT_STREAM_IDLE_TIMEOUT_MS: u64 = 300_000;
 const DEFAULT_STREAM_MAX_RETRIES: u64 = 5;
 const DEFAULT_REQUEST_MAX_RETRIES: u64 = 4;
+const DEFAULT_ANTHROPIC_MODELS: [&str; 2] = ["claude-sonnet-4-6", "claude-opus-4-6"];
 pub const DEFAULT_WEBSOCKET_CONNECT_TIMEOUT_MS: u64 = 15_000;
 /// Hard cap for user-configured `stream_max_retries`.
 const MAX_STREAM_MAX_RETRIES: u64 = 100;
@@ -45,12 +46,15 @@ pub enum WireApi {
     /// The Responses API exposed by OpenAI at `/v1/responses`.
     #[default]
     Responses,
+    /// The Anthropic Messages API exposed at `/v1/messages`.
+    Anthropic,
 }
 
 impl fmt::Display for WireApi {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let value = match self {
             Self::Responses => "responses",
+            Self::Anthropic => "anthropic",
         };
         f.write_str(value)
     }
@@ -64,8 +68,12 @@ impl<'de> Deserialize<'de> for WireApi {
         let value = String::deserialize(deserializer)?;
         match value.as_str() {
             "responses" => Ok(Self::Responses),
+            "anthropic" => Ok(Self::Anthropic),
             "chat" => Err(serde::de::Error::custom(CHAT_WIRE_API_REMOVED_ERROR)),
-            _ => Err(serde::de::Error::unknown_variant(&value, &["responses"])),
+            _ => Err(serde::de::Error::unknown_variant(
+                &value,
+                &["responses", "anthropic"],
+            )),
         }
     }
 }
@@ -93,6 +101,9 @@ pub struct ModelProviderInfo {
     /// Which wire protocol this provider expects.
     #[serde(default)]
     pub wire_api: WireApi,
+    /// Ordered model slugs exposed for this provider in pickers and metadata lookup.
+    #[serde(default)]
+    pub models: Option<Vec<String>>,
     /// Optional query parameters to append to the base URL.
     pub query_params: Option<HashMap<String, String>>,
     /// Additional HTTP headers to include in requests to this provider where
@@ -183,10 +194,12 @@ impl ModelProviderInfo {
     }
 
     pub fn to_api_provider(&self, auth_mode: Option<AuthMode>) -> CodexResult<ApiProvider> {
-        let default_base_url = if matches!(auth_mode, Some(AuthMode::Chatgpt)) {
-            "https://chatgpt.com/backend-api/codex"
-        } else {
-            "https://api.openai.com/v1"
+        let default_base_url = match self.wire_api {
+            WireApi::Anthropic => "https://api.anthropic.com",
+            WireApi::Responses if matches!(auth_mode, Some(AuthMode::Chatgpt)) => {
+                "https://chatgpt.com/backend-api/codex"
+            }
+            WireApi::Responses => "https://api.openai.com/v1",
         };
         let base_url = self
             .base_url
@@ -270,6 +283,7 @@ impl ModelProviderInfo {
             experimental_bearer_token: None,
             auth: None,
             wire_api: WireApi::Responses,
+            models: None,
             query_params: None,
             http_headers: Some(
                 [("version".to_string(), env!("CARGO_PKG_VERSION").to_string())]
@@ -307,6 +321,29 @@ impl ModelProviderInfo {
 
     pub fn has_command_auth(&self) -> bool {
         self.auth.is_some()
+    }
+
+    /// Resolve the ordered model slugs exposed by this provider for pickers.
+    ///
+    /// Explicit `models` always win. When `models` is missing or empty,
+    /// Anthropic providers fall back to a small built-in catalog while
+    /// Responses providers defer to remote `/models` discovery.
+    pub fn resolved_model_slugs(&self) -> Option<Vec<String>> {
+        if let Some(models) = self.models.as_ref()
+            && !models.is_empty()
+        {
+            return Some(models.clone());
+        }
+
+        match self.wire_api {
+            WireApi::Anthropic => Some(
+                DEFAULT_ANTHROPIC_MODELS
+                    .iter()
+                    .map(|slug| (*slug).to_string())
+                    .collect(),
+            ),
+            WireApi::Responses => None,
+        }
     }
 }
 
@@ -371,6 +408,7 @@ pub fn create_oss_provider_with_base_url(base_url: &str, wire_api: WireApi) -> M
         experimental_bearer_token: None,
         auth: None,
         wire_api,
+        models: None,
         query_params: None,
         http_headers: None,
         env_http_headers: None,

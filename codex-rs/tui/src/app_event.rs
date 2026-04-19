@@ -32,6 +32,7 @@ use crate::bottom_pane::StatusLineItem;
 use crate::bottom_pane::TerminalTitleItem;
 use crate::history_cell::HistoryCell;
 use crate::legacy_core::plugins::PluginCapabilitySummary;
+use crate::model_catalog::ModelPickerEntry;
 
 use codex_config::types::ApprovalsReviewer;
 use codex_features::Feature;
@@ -361,6 +362,7 @@ pub(crate) enum AppEvent {
     /// Persist the selected model and reasoning effort to the appropriate config.
     PersistModelSelection {
         model: String,
+        provider_id: String,
         effort: Option<ReasoningEffort>,
     },
 
@@ -404,7 +406,7 @@ pub(crate) enum AppEvent {
 
     /// Open the reasoning selection popup after picking a model.
     OpenReasoningPopup {
-        model: ModelPreset,
+        model: ModelPickerEntry,
     },
 
     /// Open the Plan-mode reasoning scope prompt for the selected model/effort.

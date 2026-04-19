@@ -425,6 +425,7 @@ async fn guardian_subagent_does_not_inherit_parent_exec_policy_rules() {
         auth_manager.clone(),
         /*model_catalog*/ None,
         CollaborationModesConfig::default(),
+        config.to_models_manager_config(),
     ));
     let plugins_manager = Arc::new(PluginsManager::new(config.codex_home.to_path_buf()));
     let skills_manager = Arc::new(SkillsManager::new(

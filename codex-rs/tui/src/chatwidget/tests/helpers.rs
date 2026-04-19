@@ -134,6 +134,7 @@ pub(super) fn test_model_catalog(config: &Config) -> Arc<ModelCatalog> {
     };
     Arc::new(ModelCatalog::new(
         crate::legacy_core::test_support::all_model_presets().clone(),
+        config,
         collaboration_modes_config,
     ))
 }
@@ -407,6 +408,7 @@ pub(crate) fn set_fast_mode_test_catalog(chat: &mut ChatWidget) {
 
     chat.model_catalog = Arc::new(ModelCatalog::new(
         models,
+        &chat.config,
         CollaborationModesConfig {
             default_mode_request_user_input: chat
                 .config

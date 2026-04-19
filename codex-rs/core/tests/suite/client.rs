@@ -840,6 +840,7 @@ async fn send_provider_auth_request(server: &MockServer, auth: ModelProviderAuth
         experimental_bearer_token: None,
         auth: Some(auth),
         wire_api: WireApi::Responses,
+        models: None,
         query_params: None,
         http_headers: None,
         env_http_headers: None,
@@ -918,6 +919,143 @@ async fn send_provider_auth_request(server: &MockServer, auth: ModelProviderAuth
             break;
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn anthropic_provider_streams_messages_api_requests() {
+    skip_if_no_network!();
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .and(header_regex("Authorization", "Bearer anthropic-token"))
+        .and(header("x-api-key", "anthropic-token"))
+        .and(header("anthropic-version", "2023-06-01"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_raw(
+                    concat!(
+                        "event: message_start\n",
+                        "data: {\"message\":{\"id\":\"msg_1\",\"usage\":{\"input_tokens\":11}}}\n\n",
+                        "event: content_block_start\n",
+                        "data: {\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                        "event: content_block_delta\n",
+                        "data: {\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello from Claude\"}}\n\n",
+                        "event: content_block_stop\n",
+                        "data: {\"index\":0}\n\n",
+                        "event: message_delta\n",
+                        "data: {\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":7}}\n\n",
+                        "event: message_stop\n",
+                        "data: {}\n\n"
+                    ),
+                    "text/event-stream",
+                ),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let provider = ModelProviderInfo {
+        name: "Claude".into(),
+        base_url: Some(server.uri()),
+        env_key: None,
+        env_key_instructions: None,
+        experimental_bearer_token: Some("anthropic-token".into()),
+        auth: None,
+        wire_api: WireApi::Anthropic,
+        models: None,
+        query_params: None,
+        http_headers: None,
+        env_http_headers: None,
+        request_max_retries: Some(0),
+        stream_max_retries: Some(0),
+        stream_idle_timeout_ms: Some(5_000),
+        websocket_connect_timeout_ms: None,
+        requires_openai_auth: false,
+        supports_websockets: false,
+    };
+
+    let codex_home = TempDir::new().unwrap();
+    let mut config = load_default_config_for_test(&codex_home).await;
+    config.model_provider_id = "claude".to_string();
+    config.model_provider = provider.clone();
+    config.model = Some("claude-sonnet-4-7".to_string());
+    let effort = config.model_reasoning_effort;
+    let summary = config.model_reasoning_summary;
+    let config = Arc::new(config);
+    let model_info =
+        codex_core::test_support::construct_model_info_offline("claude-sonnet-4-7", &config);
+    let conversation_id = ThreadId::new();
+    let session_telemetry = SessionTelemetry::new(
+        conversation_id,
+        "claude-sonnet-4-7",
+        model_info.slug.as_str(),
+        /*account_id*/ None,
+        Some("test@test.com".to_string()),
+        /*auth_mode*/ None,
+        "test_originator".to_string(),
+        /*log_user_prompts*/ false,
+        "test".to_string(),
+        SessionSource::Exec,
+    );
+    let client = ModelClient::new(
+        None,
+        conversation_id,
+        /*installation_id*/ "11111111-1111-4111-8111-111111111111".to_string(),
+        provider,
+        SessionSource::Exec,
+        config.model_verbosity,
+        /*enable_request_compression*/ false,
+        /*include_timing_metrics*/ false,
+        /*beta_features_header*/ None,
+    );
+
+    let mut client_session = client.new_session();
+    let mut prompt = Prompt::default();
+    prompt.base_instructions.text = "You are concise.".to_string();
+    prompt.input.push(ResponseItem::Message {
+        id: None,
+        role: "user".to_string(),
+        content: vec![ContentItem::InputText {
+            text: "hello".to_string(),
+        }],
+        end_turn: None,
+        phase: None,
+    });
+
+    let mut stream = client_session
+        .stream(
+            &prompt,
+            &model_info,
+            &session_telemetry,
+            effort,
+            summary.unwrap_or(ReasoningSummary::Auto),
+            /*service_tier*/ None,
+            /*turn_metadata_header*/ None,
+        )
+        .await
+        .expect("anthropic stream to start");
+
+    let mut saw_text_delta = false;
+    let mut saw_completed = false;
+    while let Some(event) = stream.next().await {
+        match event.expect("stream event should succeed") {
+            ResponseEvent::OutputTextDelta(delta) => {
+                if delta == "Hello from Claude" {
+                    saw_text_delta = true;
+                }
+            }
+            ResponseEvent::Completed { .. } => {
+                saw_completed = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    assert!(saw_text_delta);
+    assert!(saw_completed);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2137,6 +2275,7 @@ async fn azure_responses_request_includes_store_and_reasoning_ids() {
         experimental_bearer_token: None,
         auth: None,
         wire_api: WireApi::Responses,
+        models: None,
         query_params: None,
         http_headers: None,
         env_http_headers: None,
@@ -2760,6 +2899,7 @@ async fn azure_overrides_assign_properties_used_for_responses_url() {
         )])),
         env_key_instructions: None,
         wire_api: WireApi::Responses,
+        models: None,
         http_headers: Some(std::collections::HashMap::from([(
             "Custom-Header".to_string(),
             "Value".to_string(),
@@ -2846,6 +2986,7 @@ async fn env_var_overrides_loaded_auth() {
         experimental_bearer_token: None,
         auth: None,
         wire_api: WireApi::Responses,
+        models: None,
         http_headers: Some(std::collections::HashMap::from([(
             "Custom-Header".to_string(),
             "Value".to_string(),

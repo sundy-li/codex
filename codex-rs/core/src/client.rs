@@ -48,7 +48,6 @@ use codex_api::RequestTelemetry;
 use codex_api::ReqwestTransport;
 use codex_api::ResponseCreateWsRequest;
 use codex_api::ResponsesApiRequest;
-use codex_api::ResponsesClient as ApiResponsesClient;
 use codex_api::ResponsesOptions as ApiResponsesOptions;
 use codex_api::ResponsesWebsocketClient as ApiWebSocketResponsesClient;
 use codex_api::ResponsesWebsocketConnection as ApiWebSocketConnection;
@@ -283,6 +282,17 @@ fn sideband_websocket_auth_headers(api_auth: &dyn AuthProvider) -> ApiHeaderMap 
 }
 
 impl ModelClient {
+    fn runtime_capabilities(&self) -> codex_model_runtime::RuntimeCapabilities {
+        codex_model_runtime::create_model_turn_runtime(self.state.provider.info()).capabilities()
+    }
+
+    fn unsupported_provider_feature_error(&self, feature: &str) -> CodexErr {
+        CodexErr::InvalidRequest(format!(
+            "configured model provider `{}` does not support {feature}",
+            self.state.provider.info().name
+        ))
+    }
+
     #[allow(clippy::too_many_arguments)]
     /// Creates a new session-scoped `ModelClient`.
     ///
@@ -414,6 +424,9 @@ impl ModelClient {
         if prompt.input.is_empty() {
             return Ok(Vec::new());
         }
+        if !self.runtime_capabilities().supports_compaction {
+            return Err(self.unsupported_provider_feature_error("conversation compaction"));
+        }
         let client_setup = self.current_client_setup().await?;
         let transport = ReqwestTransport::new(build_reqwest_client());
         let request_telemetry = Self::build_request_telemetry(
@@ -476,6 +489,9 @@ impl ModelClient {
         session_config: ApiRealtimeSessionConfig,
         extra_headers: ApiHeaderMap,
     ) -> Result<RealtimeWebrtcCallStart> {
+        if !self.runtime_capabilities().supports_realtime {
+            return Err(self.unsupported_provider_feature_error("realtime conversations"));
+        }
         // Create the media call over HTTP first, then retain matching auth so realtime can attach
         // the server-side control WebSocket to the call id from that HTTP response.
         let client_setup = self.current_client_setup().await?;
@@ -511,6 +527,9 @@ impl ModelClient {
     ) -> Result<Vec<ApiMemorySummarizeOutput>> {
         if raw_memories.is_empty() {
             return Ok(Vec::new());
+        }
+        if !self.runtime_capabilities().supports_memories {
+            return Err(self.unsupported_provider_feature_error("memory summarization"));
         }
 
         let client_setup = self.current_client_setup().await?;
@@ -906,6 +925,58 @@ impl ModelClientSession {
         }
     }
 
+    fn build_turn_request(
+        &self,
+        prompt: &Prompt,
+        model_info: &ModelInfo,
+        effort: Option<ReasoningEffortConfig>,
+        summary: ReasoningSummaryConfig,
+        service_tier: Option<ServiceTier>,
+        turn_metadata_header: Option<&str>,
+        compression: Compression,
+    ) -> codex_model_runtime::TurnRequest {
+        let verbosity = if model_info.support_verbosity {
+            self.client
+                .state
+                .model_verbosity
+                .or(model_info.default_verbosity)
+        } else {
+            if self.client.state.model_verbosity.is_some() {
+                warn!(
+                    "model_verbosity is set but ignored as the model does not support verbosity: {}",
+                    model_info.slug
+                );
+            }
+            None
+        };
+        let turn_metadata_header = parse_turn_metadata_header(turn_metadata_header);
+        let mut extra_headers = build_responses_headers(
+            self.client.state.beta_features_header.as_deref(),
+            Some(&self.turn_state),
+            turn_metadata_header.as_ref(),
+        );
+        extra_headers.extend(self.client.build_responses_identity_headers());
+
+        codex_model_runtime::TurnRequest {
+            model: model_info.clone(),
+            instructions: prompt.base_instructions.text.clone(),
+            input: prompt.get_formatted_input(),
+            tools: prompt.tools.clone(),
+            parallel_tool_calls: prompt.parallel_tool_calls,
+            output_schema: prompt.output_schema.clone(),
+            reasoning_effort: effort,
+            reasoning_summary: summary,
+            service_tier,
+            verbosity,
+            conversation_id: self.client.state.conversation_id.to_string(),
+            session_source: self.client.state.session_source.clone(),
+            installation_id: self.client.state.installation_id.clone(),
+            extra_headers,
+            compression,
+            turn_state: Some(Arc::clone(&self.turn_state)),
+        }
+    }
+
     fn get_incremental_items(
         &self,
         request: &ResponsesApiRequest,
@@ -1154,39 +1225,28 @@ impl ModelClientSession {
         let mut auth_recovery = auth_manager
             .as_ref()
             .map(AuthManager::unauthorized_recovery);
-        let mut pending_retry = PendingUnauthorizedRetry::default();
         loop {
             let client_setup = self.client.current_client_setup().await?;
-            let transport = ReqwestTransport::new(build_reqwest_client());
-            let request_auth_context = AuthRequestTelemetryContext::new(
-                client_setup.auth.as_ref().map(CodexAuth::auth_mode),
-                client_setup.api_auth.as_ref(),
-                pending_retry,
-            );
-            let (request_telemetry, sse_telemetry) = Self::build_streaming_telemetry(
-                session_telemetry,
-                request_auth_context,
-                RequestRouteTelemetry::for_endpoint(RESPONSES_ENDPOINT),
-                self.client.state.auth_env_telemetry.clone(),
-            );
             let compression = self.responses_request_compression(client_setup.auth.as_ref());
-            let options = self.build_responses_options(turn_metadata_header, compression);
-
-            let request = self.build_responses_request(
-                &client_setup.api_provider,
+            let request = self.build_turn_request(
                 prompt,
                 model_info,
                 effort,
                 summary,
                 service_tier,
-            )?;
-            let client = ApiResponsesClient::new(
-                transport,
-                client_setup.api_provider,
-                client_setup.api_auth,
-            )
-            .with_telemetry(Some(request_telemetry), Some(sse_telemetry));
-            let stream_result = client.stream_request(request, options).await;
+                turn_metadata_header,
+                compression,
+            );
+            let runtime =
+                codex_model_runtime::create_model_turn_runtime(self.client.state.provider.info());
+            let stream_result = runtime
+                .stream_turn(
+                    Arc::clone(&self.client.state.provider),
+                    client_setup.api_provider,
+                    client_setup.api_auth,
+                    request,
+                )
+                .await;
 
             match stream_result {
                 Ok(stream) => {
@@ -1196,14 +1256,12 @@ impl ModelClientSession {
                 Err(ApiError::Transport(
                     unauthorized_transport @ TransportError::Http { status, .. },
                 )) if status == StatusCode::UNAUTHORIZED => {
-                    pending_retry = PendingUnauthorizedRetry::from_recovery(
-                        handle_unauthorized(
-                            unauthorized_transport,
-                            &mut auth_recovery,
-                            session_telemetry,
-                        )
-                        .await?,
-                    );
+                    handle_unauthorized(
+                        unauthorized_transport,
+                        &mut auth_recovery,
+                        session_telemetry,
+                    )
+                    .await?;
                     continue;
                 }
                 Err(err) => return Err(map_api_error(err)),
@@ -1327,24 +1385,6 @@ impl ModelClientSession {
         }
     }
 
-    /// Builds request and SSE telemetry for streaming API calls.
-    fn build_streaming_telemetry(
-        session_telemetry: &SessionTelemetry,
-        auth_context: AuthRequestTelemetryContext,
-        request_route_telemetry: RequestRouteTelemetry,
-        auth_env_telemetry: AuthEnvTelemetry,
-    ) -> (Arc<dyn RequestTelemetry>, Arc<dyn SseTelemetry>) {
-        let telemetry = Arc::new(ApiTelemetry::new(
-            session_telemetry.clone(),
-            auth_context,
-            request_route_telemetry,
-            auth_env_telemetry,
-        ));
-        let request_telemetry: Arc<dyn RequestTelemetry> = telemetry.clone();
-        let sse_telemetry: Arc<dyn SseTelemetry> = telemetry;
-        (request_telemetry, sse_telemetry)
-    }
-
     /// Builds telemetry for the Responses API WebSocket transport.
     fn build_websocket_telemetry(
         session_telemetry: &SessionTelemetry,
@@ -1456,6 +1496,18 @@ impl ModelClientSession {
                     }
                 }
 
+                self.stream_responses_api(
+                    prompt,
+                    model_info,
+                    session_telemetry,
+                    effort,
+                    summary,
+                    service_tier,
+                    turn_metadata_header,
+                )
+                .await
+            }
+            WireApi::Anthropic => {
                 self.stream_responses_api(
                     prompt,
                     model_info,

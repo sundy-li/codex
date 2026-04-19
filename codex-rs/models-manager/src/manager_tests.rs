@@ -94,6 +94,7 @@ fn provider_for(base_url: String) -> ModelProviderInfo {
         experimental_bearer_token: None,
         auth: None,
         wire_api: WireApi::Responses,
+        models: None,
         query_params: None,
         http_headers: None,
         env_http_headers: None,
@@ -252,6 +253,7 @@ async fn get_model_info_tracks_fallback_usage() {
         auth_manager,
         /*model_catalog*/ None,
         CollaborationModesConfig::default(),
+        config.clone(),
     );
     let known_slug = manager
         .get_remote_models()
@@ -287,6 +289,7 @@ async fn get_model_info_uses_custom_catalog() {
             models: vec![overlay],
         }),
         CollaborationModesConfig::default(),
+        config.clone(),
     );
 
     let model_info = manager
@@ -298,6 +301,45 @@ async fn get_model_info_uses_custom_catalog() {
     assert_eq!(model_info.context_window, Some(272_000));
     assert!(model_info.supports_image_detail_original);
     assert!(!model_info.supports_parallel_tool_calls);
+    assert!(!model_info.used_fallback_model_metadata);
+}
+
+#[tokio::test]
+async fn get_model_info_uses_provider_models_without_fallback_metadata() {
+    let codex_home = tempdir().expect("temp dir");
+    let config = ModelsManagerConfig {
+        selected_model: Some("claude-sonnet-4-6".to_string()),
+        provider_models: vec!["claude-sonnet-4-6".to_string()],
+        ..Default::default()
+    };
+    let auth_manager = AuthManager::from_auth_for_testing(CodexAuth::from_api_key("Test API Key"));
+    let manager = ModelsManager::with_provider_for_tests(
+        codex_home.path().to_path_buf(),
+        auth_manager,
+        ModelProviderInfo {
+            name: "Claude".into(),
+            base_url: Some("https://api.anthropic.com".into()),
+            env_key: Some("ANTHROPIC_API_KEY".into()),
+            env_key_instructions: None,
+            experimental_bearer_token: None,
+            auth: None,
+            wire_api: WireApi::Anthropic,
+            models: Some(vec!["claude-sonnet-4-6".to_string()]),
+            query_params: None,
+            http_headers: None,
+            env_http_headers: None,
+            request_max_retries: None,
+            stream_max_retries: None,
+            stream_idle_timeout_ms: None,
+            websocket_connect_timeout_ms: None,
+            requires_openai_auth: false,
+            supports_websockets: false,
+        },
+    );
+
+    let model_info = manager.get_model_info("claude-sonnet-4-6", &config).await;
+
+    assert_eq!(model_info.slug, "claude-sonnet-4-6");
     assert!(!model_info.used_fallback_model_metadata);
 }
 
@@ -315,6 +357,7 @@ async fn get_model_info_matches_namespaced_suffix() {
             models: vec![remote],
         }),
         CollaborationModesConfig::default(),
+        config.clone(),
     );
     let namespaced_model = "custom/gpt-image".to_string();
 
@@ -335,6 +378,7 @@ async fn get_model_info_rejects_multi_segment_namespace_suffix_matching() {
         auth_manager,
         /*model_catalog*/ None,
         CollaborationModesConfig::default(),
+        config.clone(),
     );
     let known_slug = manager
         .get_remote_models()
@@ -401,6 +445,47 @@ async fn refresh_available_models_sorts_by_priority() {
         1,
         "expected a single /models request"
     );
+}
+
+#[tokio::test]
+async fn list_models_uses_provider_model_order() {
+    let codex_home = tempdir().expect("temp dir");
+    let auth_manager = AuthManager::from_auth_for_testing(CodexAuth::from_api_key("Test API Key"));
+    let manager = ModelsManager::with_provider_for_tests(
+        codex_home.path().to_path_buf(),
+        auth_manager,
+        ModelProviderInfo {
+            name: "Claude".into(),
+            base_url: Some("https://api.anthropic.com".into()),
+            env_key: Some("ANTHROPIC_API_KEY".into()),
+            env_key_instructions: None,
+            experimental_bearer_token: None,
+            auth: None,
+            wire_api: WireApi::Anthropic,
+            models: Some(vec![
+                "claude-opus-4-6".to_string(),
+                "claude-sonnet-4-6".to_string(),
+            ]),
+            query_params: None,
+            http_headers: None,
+            env_http_headers: None,
+            request_max_retries: None,
+            stream_max_retries: None,
+            stream_idle_timeout_ms: None,
+            websocket_connect_timeout_ms: None,
+            requires_openai_auth: false,
+            supports_websockets: false,
+        },
+    );
+
+    let available = manager.list_models(RefreshStrategy::Offline).await;
+    let ordered_models = available
+        .iter()
+        .filter(|preset| preset.show_in_picker)
+        .map(|preset| preset.model.as_str())
+        .collect::<Vec<_>>();
+
+    assert_eq!(ordered_models, vec!["claude-opus-4-6", "claude-sonnet-4-6"]);
 }
 
 #[tokio::test]
